@@ -20988,6 +20988,12 @@ finish_function (bool inline_p)
 	  || is_valid_constexpr_fn (fndecl, /*complain*/false))
 	 && potential_constant_expression (DECL_SAVED_TREE (fndecl)));
 
+  /* Run the [[gnu::body_hook]] hooks while the body is still as parsed:
+     before cp_fold_function_non_odr_use, cp_fold_function and
+     cp_genericize change it.  */
+  if (!processing_template_decl && flag_reflection)
+    run_body_hooks (fndecl);
+
   /* Invoke the pre-genericize plugin before we start munging things.  */
   if (!processing_template_decl)
     invoke_plugin_callbacks (PLUGIN_PRE_GENERICIZE, fndecl);

@@ -3497,6 +3497,75 @@ eval_has_body (tree r)
 
 static tree unwrap_for_scope (tree);
 
+/* Run the [[gnu::body_hook (H)]] hooks of FNDECL, whose body has just been
+   parsed and not yet folded.  Each H is called as H (^^FNDECL), as a
+   manifestly constant-evaluated expression at namespace scope, so a hook can
+   walk body_of (^^FNDECL) as written.  If H returns bool, false makes the
+   program ill-formed.  If it returns a value of another non-void type, that
+   type must be structural, and the value is added to FNDECL as an
+   annotation, so that annotations_of (^^FNDECL) finds it later.  */
+
+void
+run_body_hooks (tree fndecl)
+{
+  for (tree a = lookup_attribute ("gnu", "body_hook", DECL_ATTRIBUTES (fndecl));
+       a;
+       a = lookup_attribute ("gnu", "body_hook", TREE_CHAIN (a)))
+    {
+      tree hook = TREE_VALUE (TREE_VALUE (a));
+      if (error_operand_p (hook))
+	continue;
+      location_t loc = cp_expr_loc_or_loc (hook,
+					   DECL_SOURCE_LOCATION (fndecl));
+      tree val;
+      /* Don't collect garbage while the call's trees are only on the
+	 stack, e.g. when the hook instantiates a function template.  */
+      ++function_depth;
+      push_to_top_level ();
+      {
+	releasing_vec args;
+	vec_safe_push (args, get_reflection_raw (loc, fndecl));
+	tree call = finish_call_expr (hook, &args, /*disallow_virtual=*/true,
+				      /*koenig_p=*/false,
+				      tf_warning_or_error);
+	if (error_operand_p (call))
+	  val = error_mark_node;
+	else
+	  val = cxx_constant_value (call);
+      }
+      pop_from_top_level ();
+      --function_depth;
+
+      if (error_operand_p (val))
+	continue;
+      tree type = TREE_TYPE (val);
+      if (!type || VOID_TYPE_P (type))
+	continue;
+      if (TREE_CODE (type) == BOOLEAN_TYPE)
+	{
+	  if (integer_zerop (val))
+	    error_at (loc, "body hook %qE rejected %qD", hook, fndecl);
+	  continue;
+	}
+      if (!structural_type_p (type))
+	{
+	  auto_diagnostic_group d;
+	  error_at (loc, "the result of body hook %qE for %qD does not have "
+		    "structural type", hook, fndecl);
+	  structural_type_p (type, true);
+	  continue;
+	}
+      /* Add the result as an annotation, as handle_annotation_attribute
+	 would for [[=val]].  */
+      tree args = build_tree_list (NULL_TREE, val);
+      ATTR_UNIQUE_VALUE_P (args) = 1;
+      DECL_ATTRIBUTES (fndecl)
+	= tree_cons (build_tree_list (internal_identifier,
+				      annotation_identifier),
+		     args, DECL_ATTRIBUTES (fndecl));
+    }
+}
+
 /* Process std::meta::body_of.
    Returns: The reflection of the body of the function represented by r.
    Throws: meta::exception unless r represents a function and is defined.  */
