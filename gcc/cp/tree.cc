@@ -48,7 +48,6 @@ static tree handle_init_priority_attribute (tree *, tree, tree, int, bool *);
 static tree handle_abi_tag_attribute (tree *, tree, tree, int, bool *);
 static tree handle_no_dangling_attribute (tree *, tree, tree, int, bool *);
 static tree handle_annotation_attribute (tree *, tree, tree, int, bool *);
-static tree handle_body_hook_attribute (tree *, tree, tree, int, bool *);
 static tree handle_trivial_abi_attribute (tree *, tree, tree, int, bool *);
 static tree handle_gnu_trivial_abi_attribute (tree *, tree, tree, int, bool *);
 static tree handle_no_specializations_attribute (tree *, tree, tree, int,
@@ -5648,8 +5647,6 @@ static const attribute_spec cxx_gnu_attributes[] =
     handle_gnu_no_specializations_attribute, NULL },
   { "trivial_abi", 0, 0, false, true, false, true,
     handle_gnu_trivial_abi_attribute, NULL },
-  { "body_hook", 1, 1, true, false, false, false,
-    handle_body_hook_attribute, NULL },
 };
 // clang-format on
 
@@ -6064,29 +6061,6 @@ handle_annotation_attribute (tree *node, tree ARG_UNUSED (name),
       TREE_VALUE (args) = maybe_wrap_with_location (TREE_VALUE (args), loc);
     }
   ATTR_UNIQUE_VALUE_P (args) = 1;
-  return NULL_TREE;
-}
-
-/* Handle a "body_hook" attribute: [[gnu::body_hook (H)]] on a function
-   definition.  H is called as H (^^F) when F's body has been parsed, before
-   anything in it is folded; see run_body_hooks.  */
-
-static tree
-handle_body_hook_attribute (tree *node, tree name, tree, int,
-			    bool *no_add_attrs)
-{
-  if (TREE_CODE (*node) != FUNCTION_DECL)
-    {
-      warning (OPT_Wattributes, "%qE attribute only applies to functions",
-	       name);
-      *no_add_attrs = true;
-    }
-  else if (!flag_reflection)
-    {
-      warning (OPT_Wattributes, "%qE attribute requires %<-freflection%>",
-	       name);
-      *no_add_attrs = true;
-    }
   return NULL_TREE;
 }
 

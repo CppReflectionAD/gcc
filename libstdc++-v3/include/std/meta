@@ -704,6 +704,29 @@ _GLIBCXX_BEGIN_NAMESPACE_VERSION
       return access_context { _M_scope, __cls };
     }
 
+    namespace hooks
+    {
+      // [[=std::meta::hooks::function(h)]] on a function definition F
+      // makes the compiler call h(^^F) when F's body has been parsed,
+      // before the implementation transforms it, so that body_of(^^F)
+      // in h sees the body as written.  If h returns bool, false makes
+      // the program ill-formed; if it returns another non-void value, of
+      // structural type, the value is added to F as an annotation.  (A
+      // GCC extension, for the body-hook prototype.)
+      template<typename _Hook>
+	struct function
+	{
+	  _Hook hook;
+
+	  consteval decltype(auto)
+	  operator()(info __f) const
+	  { return hook(__f); }
+	};
+
+      template<typename _Hook>
+	function(_Hook) -> function<_Hook>;
+    } // namespace hooks
+
   } // namespace meta
 
   // [meta.define.static], promoting to static storage strings
