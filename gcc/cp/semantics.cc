@@ -650,8 +650,8 @@ at_try_scope ()
 }
 
 /* Finish a scope.  If REFLECT_BLOCK, the scope is a block that is a
-   statement of a block, which gets a BIND_EXPR even if it declares nothing
-   (see BIND_EXPR_REFLECT_BLOCK).  */
+   statement of a block or of an if, which gets a BIND_EXPR even if it
+   declares nothing (see BIND_EXPR_REFLECT_BLOCK).  */
 
 tree
 do_poplevel (tree stmt_list, bool reflect_block)
@@ -1421,7 +1421,7 @@ finish_if_stmt (tree if_stmt)
     }
   scope = do_poplevel (scope);
   if (flag_reflection && TREE_CODE (scope) == BIND_EXPR)
-    BIND_EXPR_REFLECT_IF_SCOPE (scope) = 1;
+    BIND_EXPR_REFLECT_SELECTION_SCOPE (scope) = 1;
   add_stmt (scope);
 }
 
@@ -2065,7 +2065,10 @@ finish_switch_stmt (tree switch_stmt)
 
   scope = SWITCH_STMT_SCOPE (switch_stmt);
   SWITCH_STMT_SCOPE (switch_stmt) = NULL;
-  add_stmt (do_poplevel (scope));
+  scope = do_poplevel (scope);
+  if (flag_reflection && TREE_CODE (scope) == BIND_EXPR)
+    BIND_EXPR_REFLECT_SELECTION_SCOPE (scope) = 1;
+  add_stmt (scope);
 }
 
 /* Begin a try-block.  Returns a newly-created TRY_BLOCK if
@@ -2324,6 +2327,17 @@ finish_compound_stmt (tree stmt)
 
   /* ??? See c_end_compound_stmt wrt statement expressions.  */
   add_stmt (stmt);
+
+  /* A BIND_EXPR that do_poplevel made only for std::meta::statements_of has
+     the location of the `}'.  Take it away, so that gimplifying the block
+     doesn't give that location to what it builds without one, such as the
+     predictor of a `continue', which isn't so without -freflection.  */
+  if (!processing_template_decl
+      && TREE_CODE (stmt) == BIND_EXPR
+      && BIND_EXPR_REFLECT_BLOCK (stmt)
+      && !BIND_EXPR_VARS (stmt)
+      && !BIND_EXPR_BLOCK (stmt))
+    SET_EXPR_LOCATION (stmt, UNKNOWN_LOCATION);
 }
 
 /* Finish an asm string literal, which can be a string literal

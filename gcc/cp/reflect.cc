@@ -322,6 +322,20 @@ null_reflection_p (const_tree t)
   return integer_zerop (t) && REFLECTION_TYPE_P (TREE_TYPE (t));
 }
 
+static tree eval_is_statement (tree);
+
+/* True iff T is a reflection of a statement.  Such a reflection is never
+   dependent: nothing names a statement, so it can only be a value computed
+   from a reflection of a function, like statements_of (body_of (^^f)).  */
+
+bool
+statement_reflection_p (const_tree t)
+{
+  return (REFLECT_EXPR_P (t)
+	  && (eval_is_statement (REFLECT_EXPR_HANDLE (const_cast<tree> (t)))
+	      == boolean_true_node));
+}
+
 /* If R represents a null reflection, rewrite it with something the ME
    can process; that is, something that doesn't use REFLECT_EXPR.  */
 
@@ -2815,6 +2829,35 @@ eval_type_of (location_t loc, const constexpr_ctx *ctx, tree r,
   return get_reflection_raw (loc, type_of (r, kind));
 }
 
+static tree eval_is_statement (tree);
+static tree selection_of_scope (tree);
+
+/* The location where the statement S starts, or UNKNOWN_LOCATION.  Look
+   through the trees that wrap an expression statement, which may have no
+   location of their own, and through the scope of an `if' or `switch',
+   which starts where the `if' or `switch' does.  A block has none: GCC
+   keeps only the location of its closing brace, in its BIND_EXPR.  */
+
+static location_t
+statement_location (tree s)
+{
+  s = selection_of_scope (s);
+  if (TREE_CODE (s) == STATEMENT_LIST || TREE_CODE (s) == BIND_EXPR)
+    return UNKNOWN_LOCATION;
+  while (!EXPR_HAS_LOCATION (s)
+	 && (TREE_CODE (s) == CLEANUP_POINT_EXPR
+	     || TREE_CODE (s) == EXPR_STMT
+	     || (CONVERT_EXPR_P (s) && VOID_TYPE_P (TREE_TYPE (s)))))
+    s = TREE_OPERAND (s, 0);
+  if (EXPR_HAS_LOCATION (s))
+    return get_start (EXPR_LOCATION (s));
+  /* A null statement, or a declaration statement, whose DECL_EXPR has no
+     location.  */
+  if (TREE_CODE (s) == DECL_EXPR)
+    return DECL_SOURCE_LOCATION (DECL_EXPR_DECL (s));
+  return UNKNOWN_LOCATION;
+}
+
 /* Process std::meta::source_location_of.
    Returns: If r represents a value, a type other than a class type or an
    enumeration type, the global namespace, or a data member description,
@@ -2844,6 +2887,8 @@ eval_source_location_of (location_t loc, tree r, reflect_kind kind,
     rloc = DECL_SOURCE_LOCATION (r);
   else if (eval_is_annotation (r, kind) == boolean_true_node)
     rloc = EXPR_LOCATION (TREE_VALUE (TREE_VALUE (r)));
+  else if (eval_is_statement (r) == boolean_true_node)
+    rloc = statement_location (r);
   tree decl = NULL_TREE, field = NULL_TREE;
   if (rloc != UNKNOWN_LOCATION)
     {
@@ -3504,17 +3549,45 @@ eh_cleanup_p (tree handler)
 		       || TREE_CODE (handler) == EH_FILTER_EXPR));
 }
 
-/* The `if' of SCOPE, if SCOPE is a BIND_EXPR_REFLECT_IF_SCOPE that still
-   holds one, else SCOPE.  The `if' is the last statement of the scope, after
-   the declarations of its init-statement and condition, or of the body of the
-   TRY_FINALLY_EXPR that destroys a variable they declare.  */
+/* Whether T runs a cleanup, such as the destructor of a local variable,
+   after the rest of its block, which it holds; if so, set *BODY to that
+   rest.  cp_genericize lowers the CLEANUP_STMT of such a variable to a
+   TRY_FINALLY_EXPR, or for a named return value, which is destroyed only
+   if an exception is thrown, to a TRY_CATCH_EXPR.  An immediate function
+   is never genericized, so its body keeps the CLEANUP_STMT.  */
+
+static bool
+cleanup_statement_p (tree t, tree *body)
+{
+  if (!t)
+    return false;
+  if (TREE_CODE (t) == TRY_FINALLY_EXPR
+      || (TREE_CODE (t) == TRY_CATCH_EXPR
+	  && eh_cleanup_p (TREE_OPERAND (t, 1))))
+    {
+      *body = TREE_OPERAND (t, 0);
+      return true;
+    }
+  if (TREE_CODE (t) == CLEANUP_STMT)
+    {
+      *body = CLEANUP_BODY (t);
+      return true;
+    }
+  return false;
+}
+
+/* The `if' or `switch' of SCOPE, if SCOPE is a
+   BIND_EXPR_REFLECT_SELECTION_SCOPE that still holds one, else SCOPE.  The
+   statement is the last one of the scope, after the declarations of its
+   init-statement and condition, or of the body of the TRY_FINALLY_EXPR or
+   CLEANUP_STMT that destroys a variable they declare.  */
 
 static tree
-if_of_if_scope (tree scope)
+selection_of_scope (tree scope)
 {
   if (!scope
       || TREE_CODE (scope) != BIND_EXPR
-      || !BIND_EXPR_REFLECT_IF_SCOPE (scope))
+      || !BIND_EXPR_REFLECT_SELECTION_SCOPE (scope))
     return scope;
   tree t = BIND_EXPR_BODY (scope);
   while (t)
@@ -3526,16 +3599,25 @@ if_of_if_scope (tree scope)
 	    last = s;
 	t = last;
       }
-    else if (TREE_CODE (t) == TRY_FINALLY_EXPR
-	     || (TREE_CODE (t) == TRY_CATCH_EXPR
-		 && eh_cleanup_p (TREE_OPERAND (t, 1))))
-      t = TREE_OPERAND (t, 0);
+    else if (tree body; cleanup_statement_p (t, &body))
+      t = body;
     else
       break;
   /* An `if consteval' is folded to the clause that is run.  */
-  if (t && (TREE_CODE (t) == COND_EXPR || TREE_CODE (t) == IF_STMT))
+  if (t && (TREE_CODE (t) == COND_EXPR
+	    || TREE_CODE (t) == IF_STMT
+	    || TREE_CODE (t) == SWITCH_STMT))
     return t;
   return scope;
+}
+
+/* The `if' of SCOPE, if SCOPE is the scope of one, else SCOPE.  */
+
+static tree
+if_of_if_scope (tree scope)
+{
+  tree stmt = selection_of_scope (scope);
+  return stmt && TREE_CODE (stmt) == SWITCH_STMT ? scope : stmt;
 }
 
 /* True if STMT is a statement that the front end adds to a function body
@@ -3553,8 +3635,35 @@ if_of_if_scope (tree scope)
      add_decl_expr wraps it in a CLEANUP_POINT_EXPR, because a USING_DECL
      keeps its USING_DECL_DECLS in DECL_INITIAL, and cp_genericize_r leaves
      an empty statement in that in place of the DECL_EXPR.
+   - the DECL_EXPR that set_up_extended_ref_temp adds for the variable
+     that holds a temporary whose lifetime a declaration extends, such as
+     the T in `const T& r = T{};' or the array of a std::initializer_list.
+     It comes before the declaration, but it is part of that declaration's
+     initializer, as on clang.  add_decl_expr wraps it in a
+     CLEANUP_POINT_EXPR if the variable has a DECL_INITIAL, and otherwise
+     the declaration's split initializer initializes it.
    A statement in the source is wrapped in an EXPR_STMT or a
    CLEANUP_POINT_EXPR, so none of the other bare trees can be one.  */
+
+/* Whether DECL is a variable that make_temporary_var_for_ref_to_temp
+   created to extend the lifetime of a temporary: one with automatic
+   storage has no name, and a static one has the mangled name of a
+   reference temporary.  The variable of a structured binding can have no
+   name either.  */
+
+static bool
+extended_temporary_p (tree decl)
+{
+  if (!VAR_P (decl)
+      || !DECL_ARTIFICIAL (decl)
+      || !DECL_IGNORED_P (decl)
+      || DECL_DECOMPOSITION_P (decl))
+    return false;
+  if (!DECL_NAME (decl))
+    return !TREE_STATIC (decl);
+  return (TREE_STATIC (decl)
+	  && startswith (IDENTIFIER_POINTER (DECL_NAME (decl)), "_ZGR"));
+}
 
 static bool
 added_statement_p (tree stmt)
@@ -3564,13 +3673,15 @@ added_statement_p (tree stmt)
       tree e = TREE_OPERAND (stmt, 0);
       return (IS_EMPTY_STMT (e)
 	      || (TREE_CODE (e) == DECL_EXPR
-		  && TREE_CODE (DECL_EXPR_DECL (e)) == USING_DECL));
+		  && (TREE_CODE (DECL_EXPR_DECL (e)) == USING_DECL
+		      || extended_temporary_p (DECL_EXPR_DECL (e)))));
     }
   if (TREE_CODE (stmt) == DECL_EXPR)
     {
       tree d = DECL_EXPR_DECL (stmt);
-      return (VAR_P (d) && DECL_ARTIFICIAL (d) && !DECL_NAME (d)
-	      && TREE_CODE (TREE_TYPE (d)) == BOOLEAN_TYPE);
+      return ((VAR_P (d) && DECL_ARTIFICIAL (d) && !DECL_NAME (d)
+	       && TREE_CODE (TREE_TYPE (d)) == BOOLEAN_TYPE)
+	      || extended_temporary_p (d));
     }
   if (IS_EMPTY_STMT (stmt))
     return true;
@@ -3642,8 +3753,9 @@ reflection_record_constructor_init (tree var, tree call)
 
 /* A static local with a dynamic initializer is split too: expand_static_init
    declares it without an initializer and initializes it in an `if' on its
-   guard variable, after the declaration.  Map each guard variable to its
-   static local.  */
+   guard variable, after the declaration.  A constant-initialized static
+   local with a non-trivial destructor gets such an `if' too, which only
+   registers the destructor.  Map each guard variable to its static local.  */
 
 static GTY(()) decl_tree_map *static_init_guards;
 
@@ -3652,14 +3764,22 @@ static tree constructed_object (tree);
 /* expand_static_init (VAR, INIT) under -freflection, where GUARD is VAR's
    guard variable.  Keep the initializer as written, as for a local that
    isn't static, and remember GUARD, so that statements_of can leave out the
-   `if' as part of the declaration.  */
+   `if' as part of the declaration.  INIT is null if VAR is constant-
+   initialized, and the `if' only registers its destructor.  */
 
 void
 reflection_record_static_init (tree var, tree guard, tree init)
 {
   if (processing_template_decl
-      || !VAR_P (var) || DECL_ARTIFICIAL (var) || !init)
+      || !VAR_P (var) || DECL_ARTIFICIAL (var))
     return;
+  if (!init)
+    {
+      if (!static_init_guards)
+	static_init_guards = decl_tree_map::create_ggc (16);
+      static_init_guards->put (guard, var);
+      return;
+    }
   if (!split_initializers)
     split_initializers = decl_tree_map::create_ggc (16);
   /* reflection_split_nonconstant_init has kept an aggregate's initializer,
@@ -3888,7 +4008,7 @@ find_static_init_guard (tree *tp, int *walk_subtrees, void *)
 static bool
 split_initialization_p (tree stmt)
 {
-  if (!split_initializers)
+  if (!split_initializers && !static_init_guards)
     return false;
   while (stmt && (TREE_CODE (stmt) == CLEANUP_POINT_EXPR
 		  || TREE_CODE (stmt) == EXPR_STMT
@@ -3904,18 +4024,16 @@ split_initialization_p (tree stmt)
 	stmt = tsi_stmt (tsi_start (stmt));
     }
   if (tree obj = constructed_object (stmt))
-    return VAR_P (obj) && split_initializers->get (obj);
+    return VAR_P (obj) && split_initializers && split_initializers->get (obj);
   if (static_init_guards && stmt
       && (TREE_CODE (stmt) == IF_STMT || TREE_CODE (stmt) == COND_EXPR))
     {
       tree cond = (TREE_CODE (stmt) == IF_STMT
 		   ? IF_COND (stmt) : COND_EXPR_COND (stmt));
-      tree var = cp_walk_tree_without_duplicates (&cond,
-						  find_static_init_guard,
-						  NULL);
-      return var && split_initializers->get (var);
+      return cp_walk_tree_without_duplicates (&cond, find_static_init_guard,
+					      NULL) != NULL_TREE;
     }
-  if (!stmt || TREE_CODE (stmt) != INIT_EXPR)
+  if (!split_initializers || !stmt || TREE_CODE (stmt) != INIT_EXPR)
     return false;
   tree sub = TREE_OPERAND (stmt, 0);
   if (!handled_component_p (sub))
@@ -3968,14 +4086,14 @@ find_body_table_entries (tree *tp, int *walk_subtrees, void *data)
 /* Append to GROUPS the variables of each declaration in BODY with more than
    one declarator, as a TREE_VEC, to INITS each variable of BODY with a split
    initialization followed by its initializer as written, and to GUARDS the
-   guard variable of each static local of BODY with a dynamic initializer
-   followed by the static local, in the order a walk of BODY finds them.  */
+   guard variable of each static local of BODY with a dynamic initializer or
+   destructor followed by the static local, in the order a walk of BODY finds them.  */
 
 void
 reflection_body_tables (tree body, vec<tree> &groups, vec<tree> &inits,
 			vec<tree> &guards)
 {
-  if (!declaration_declarators && !split_initializers)
+  if (!declaration_declarators && !split_initializers && !static_init_guards)
     return;
   body_tables t;
   t.groups = &groups;
@@ -4067,6 +4185,30 @@ unwrap_for_scope (tree stmt)
     return body;
   return stmt;
 }
+
+/* Whether STMT is a BIND_EXPR that isn't a block of the source.  After a
+   label, the front end gives each variable with a non-trivial destructor a
+   scope of its own, which ends where its block does (see
+   maybe_push_cleanup_level), and cp_finish_decl does the same for a
+   variable length array.  The statements in it are statements of the
+   block.  */
+
+static bool
+transparent_scope_p (tree stmt)
+{
+  return (stmt
+	  && TREE_CODE (stmt) == BIND_EXPR
+	  && (!TREE_TYPE (stmt) || VOID_TYPE_P (TREE_TYPE (stmt)))
+	  && !BIND_EXPR_TRY_BLOCK (stmt)
+	  && !BIND_EXPR_VEC_DTOR (stmt)
+	  && !BIND_EXPR_BODY_BLOCK (stmt)
+	  && !BIND_EXPR_REFLECT_BLOCK (stmt)
+	  && !BIND_EXPR_REFLECT_BODY (stmt)
+	  && !BIND_EXPR_REFLECT_SELECTION_SCOPE (stmt)
+	  && !BIND_EXPR_REFLECT_FOR_SCOPE (stmt)
+	  && unwrap_for_scope (stmt) == stmt);
+}
+
 /* Append STMT, a statement of a block, to ELTS the way statements_of
    reports it.  */
 
@@ -4106,12 +4248,20 @@ append_block_statement (location_t loc, tree stmt,
      CLEANUP_STMT.  C++ has no try-finally statement, so report the
      statements of the body in place, and leave out the destructor call,
      which isn't in the source.  A named return value is destroyed only if
-     an exception is thrown, so its cleanup is a TRY_CATCH_EXPR instead.  */
-  if (TREE_CODE (stmt) == TRY_FINALLY_EXPR
-      || (TREE_CODE (stmt) == TRY_CATCH_EXPR
-	  && eh_cleanup_p (TREE_OPERAND (stmt, 1))))
+     an exception is thrown, so its cleanup is a TRY_CATCH_EXPR instead, and
+     an immediate function keeps the CLEANUP_STMT (cleanup_statement_p).  */
+  if (tree body; cleanup_statement_p (stmt, &body))
     {
-      tree body = TREE_OPERAND (stmt, 0);
+      if (body && TREE_CODE (body) == STATEMENT_LIST)
+	for (tree s : tsi_range (body))
+	  append_block_statement (loc, s, elts);
+      else
+	append_block_statement (loc, body, elts);
+      return;
+    }
+  if (transparent_scope_p (stmt))
+    {
+      tree body = BIND_EXPR_BODY (stmt);
       if (body && TREE_CODE (body) == STATEMENT_LIST)
 	for (tree s : tsi_range (body))
 	  append_block_statement (loc, s, elts);
@@ -4181,6 +4331,180 @@ strip_debug_begin_stmts (tree t)
   return stmt ? stmt : t;
 }
 
+/* Whether T is a labeled statement: a LABEL_EXPR for `L:', or a
+   CASE_LABEL_EXPR for `case' or `default'.  */
+
+static bool
+labeled_statement_p (tree t)
+{
+  return (t
+	  && (TREE_CODE (t) == LABEL_EXPR
+	      || TREE_CODE (t) == CASE_LABEL_EXPR));
+}
+
+/* The statement each labeled statement labels, by the LABEL_DECL of the
+   label.  In the trees, a label is a statement of its own, followed by
+   that statement.  A reflection of the label can hold a copy of its
+   LABEL_EXPR, as constexpr call caching unshares arguments, but not of the
+   LABEL_DECL.  */
+
+static GTY(()) hash_map<tree, tree> *labeled_statements;
+
+/* The key in labeled_statements of LABEL, a labeled statement.  */
+
+static tree
+labeled_statement_key (tree label)
+{
+  tree decl = (TREE_CODE (label) == LABEL_EXPR
+	       ? LABEL_EXPR_LABEL (label) : CASE_LABEL (label));
+  return decl ? decl : label;
+}
+
+/* Record STMT as the statement LABEL labels, or, if STMT is null, a null
+   statement, for a label at the end of a block.  Keep what is recorded
+   already, so that reflections of the statement compare equal.  */
+
+static void
+record_labeled_statement (tree label, tree stmt)
+{
+  if (!labeled_statements)
+    labeled_statements = hash_map<tree, tree>::create_ggc (16);
+  tree key = labeled_statement_key (label);
+  if (labeled_statements->get (key))
+    return;
+  if (!stmt)
+    stmt = reflection_null_statement_marker (EXPR_LOCATION (label));
+  labeled_statements->put (key, stmt);
+}
+
+/* ELTS from START on are statements in a row, as statements_of reports
+   them.  Make each labeled statement one statement with the one after it,
+   and record that as the statement it labels.  Go from the end, so that in
+   `a: b: s;' the statement `a' labels is `b: s;'.  */
+
+static void
+fold_labeled_statements (vec<constructor_elt, va_gc> *elts, unsigned start)
+{
+  unsigned n = vec_safe_length (elts);
+  if (n <= start)
+    return;
+  auto_vec<bool> labeled;
+  labeled.safe_grow_cleared (n);
+  unsigned next = n;
+  for (unsigned i = n; i-- > start; )
+    {
+      tree t = REFLECT_EXPR_HANDLE ((*elts)[i].value);
+      if (labeled_statement_p (t))
+	{
+	  tree stmt = NULL_TREE;
+	  if (next < n)
+	    {
+	      stmt = REFLECT_EXPR_HANDLE ((*elts)[next].value);
+	      labeled[next] = true;
+	    }
+	  record_labeled_statement (t, stmt);
+	}
+      next = i;
+    }
+  unsigned j = start;
+  for (unsigned i = start; i < n; ++i)
+    if (!labeled[i])
+      (*elts)[j++] = (*elts)[i];
+  elts->truncate (j);
+}
+
+/* Append the statements of LIST, a STATEMENT_LIST or a single statement,
+   to ELTS the way statements_of reports the statements of a block.  */
+
+static void
+append_block_statements (location_t loc, tree list,
+			 vec<constructor_elt, va_gc> **elts)
+{
+  unsigned start = vec_safe_length (*elts);
+  if (list && TREE_CODE (list) == STATEMENT_LIST)
+    for (tree stmt : tsi_range (list))
+      append_block_statement (loc, stmt, elts);
+  else if (list)
+    append_block_statement (loc, list, elts);
+  fold_labeled_statements (*elts, start);
+}
+
+/* The statement that LABEL, a labeled statement, labels.  */
+
+static tree
+labeled_statement_of (tree label)
+{
+  tree key = labeled_statement_key (label);
+  if (labeled_statements)
+    if (tree *stmt = labeled_statements->get (key))
+      return *stmt;
+  /* Each way to reflect a labeled statement records the statement it
+     labels, apart from reflecting one in a body that another translation
+     unit reflected.  */
+  record_labeled_statement (label, NULL_TREE);
+  return *labeled_statements->get (key);
+}
+
+/* T is a statement that is a part of another, such as the then statement
+   of an if, and not a block.  If it is a labeled statement, then it is a
+   STATEMENT_LIST of the label and the statement it labels; return the
+   label.  Otherwise return T.  */
+
+static tree
+labeled_clause (location_t loc, tree t)
+{
+  if (!t
+      || TREE_CODE (t) != STATEMENT_LIST
+      || STATEMENT_LIST_REFLECT_BLOCK (t))
+    return t;
+  bool labeled = false;
+  for (tree s : tsi_range (t))
+    if (TREE_CODE (s) != DEBUG_BEGIN_STMT && TREE_CODE (s) != PREDICT_EXPR)
+      {
+	labeled = labeled_statement_p (s);
+	break;
+      }
+  if (!labeled)
+    return t;
+  vec<constructor_elt, va_gc> *elts = nullptr;
+  append_block_statements (loc, t, &elts);
+  if (vec_safe_length (elts) != 1)
+    return t;
+  return REFLECT_EXPR_HANDLE ((*elts)[0].value);
+}
+
+/* A reflection of T, a part of another statement that isn't a block, such
+   as the then statement of an if.  */
+
+static tree
+clause_part (location_t loc, tree t)
+{
+  return get_reflection_raw (loc, labeled_clause (loc, t), REFLECT_UNDEF);
+}
+
+static tree get_compound_statement_reflection_for (location_t, tree, tree);
+
+/* A reflection of BODY, the body of STMT, a loop or a `switch': a block if
+   COMPOUND, even with a single statement in it, whatever the debug flags,
+   otherwise the statement, a labeled one if it is one.  */
+
+static tree
+body_part (location_t loc, tree stmt, tree body, bool compound)
+{
+  if (!compound)
+    return clause_part (loc, body);
+  tree block = strip_debug_begin_stmts (body);
+  return get_compound_statement_reflection_for (loc, stmt, block);
+}
+
+/* A reflection of BODY, the body of loop STMT.  */
+
+static tree
+loop_body_part (location_t loc, tree stmt, tree body)
+{
+  return body_part (loc, stmt, body, LOOP_BODY_COMPOUND_P (stmt));
+}
+
 /* Process std::meta::statements_of.
    Returns: A vector of reflections of top-level statements in the block.
    Throws: meta::exception if the argument does not represent a block or statement.  */
@@ -4199,10 +4523,10 @@ eval_statements_of (location_t loc, const constexpr_ctx *ctx, tree r,
 
   vec<constructor_elt, va_gc> *elts = nullptr;
 
-  /* The scope of an `if' that declares a variable is the `if'.  Its parts are
-     the declarations of its init-statement and condition, as on clang, and
-     then its own.  */
-  if (tree if_stmt = if_of_if_scope (r); if_stmt != r)
+  /* The scope of an `if' or `switch' that declares a variable is the
+     statement.  Its parts are the declarations of its init-statement and
+     condition, as on clang, and then its own.  */
+  if (tree stmt = selection_of_scope (r); stmt != r)
     {
       tree body = BIND_EXPR_BODY (r);
       if (TREE_CODE (body) == STATEMENT_LIST)
@@ -4210,35 +4534,52 @@ eval_statements_of (location_t loc, const constexpr_ctx *ctx, tree r,
 	  append_block_statement (loc, s, &elts);
       else
 	append_block_statement (loc, body, &elts);
-      /* That gave the `if' last; give its parts instead.  */
+      /* That gave the statement last; give its parts instead.  */
       if (elts && !elts->is_empty ()
-	  && REFLECT_EXPR_HANDLE (elts->last ().value) == if_stmt)
+	  && REFLECT_EXPR_HANDLE (elts->last ().value) == stmt)
 	elts->pop ();
-      r = if_stmt;
+      r = stmt;
     }
 
   if (r && (TREE_CODE (r) == BIND_EXPR || TREE_CODE (r) == STATEMENT_LIST))
     {
       /* A block in this one is one of its statements, and so is the scope
-	 of an `if' and the scope of a `for' that declares a variable.  */
+	 of an `if', a `switch' or a `for' that declares a variable.  */
       bool outer = true;
       while (r && TREE_CODE (r) == BIND_EXPR
 	     && (outer
 		 || (!BIND_EXPR_REFLECT_BLOCK (r)
-		     && !BIND_EXPR_REFLECT_IF_SCOPE (r)
+		     && !BIND_EXPR_REFLECT_SELECTION_SCOPE (r)
 		     && !BIND_EXPR_REFLECT_FOR_SCOPE (r)
 		     && unwrap_for_scope (r) == r)))
 	{
 	  r = BIND_EXPR_BODY (r);
 	  outer = false;
 	}
-      if (r && TREE_CODE (r) == STATEMENT_LIST)
+      append_block_statements (loc, r, &elts);
+      return get_vector_of_info_elts (elts);
+    }
+
+  /* A labeled statement is the label and the statement it labels; a case
+     label is the value it matches, or the values of a GNU case range, too.
+     A null statement for a label at the end of a block.  */
+  if (labeled_statement_p (r))
+    {
+      if (TREE_CODE (r) == CASE_LABEL_EXPR)
 	{
-	  for (tree stmt : tsi_range (r))
-	    append_block_statement (loc, stmt, &elts);
+	  if (CASE_LOW (r))
+	    CONSTRUCTOR_APPEND_ELT (elts, NULL_TREE,
+				    get_reflection_raw (loc, CASE_LOW (r),
+							REFLECT_UNDEF));
+	  if (CASE_HIGH (r))
+	    CONSTRUCTOR_APPEND_ELT (elts, NULL_TREE,
+				    get_reflection_raw (loc, CASE_HIGH (r),
+							REFLECT_UNDEF));
 	}
-      else if (r)
-	append_block_statement (loc, r, &elts);
+      CONSTRUCTOR_APPEND_ELT (elts, NULL_TREE,
+			      get_reflection_raw (loc,
+						  labeled_statement_of (r),
+						  REFLECT_UNDEF));
       return get_vector_of_info_elts (elts);
     }
 
@@ -4264,10 +4605,10 @@ eval_statements_of (location_t loc, const constexpr_ctx *ctx, tree r,
 				    get_reflection_raw (loc, IF_COND (r), REFLECT_UNDEF));
 	  if (THEN_CLAUSE (r))
 	    CONSTRUCTOR_APPEND_ELT (elts, NULL_TREE,
-				    get_reflection_raw (loc, THEN_CLAUSE (r), REFLECT_UNDEF));
+				    clause_part (loc, THEN_CLAUSE (r)));
 	  if (ELSE_CLAUSE (r))
 	    CONSTRUCTOR_APPEND_ELT (elts, NULL_TREE,
-				    get_reflection_raw (loc, ELSE_CLAUSE (r), REFLECT_UNDEF));
+				    clause_part (loc, ELSE_CLAUSE (r)));
 	}
       else if (TREE_CODE (r) == FOR_STMT)
 	{
@@ -4282,7 +4623,7 @@ eval_statements_of (location_t loc, const constexpr_ctx *ctx, tree r,
 				    get_reflection_raw (loc, FOR_EXPR (r), REFLECT_UNDEF));
 	  if (FOR_BODY (r))
 	    CONSTRUCTOR_APPEND_ELT (elts, NULL_TREE,
-				    get_reflection_raw (loc, FOR_BODY (r), REFLECT_UNDEF));
+				    loop_body_part (loc, r, FOR_BODY (r)));
 	}
       else if (TREE_CODE (r) == RANGE_FOR_STMT)
 	{
@@ -4306,13 +4647,13 @@ eval_statements_of (location_t loc, const constexpr_ctx *ctx, tree r,
 				    get_reflection_raw (loc, WHILE_COND (r), REFLECT_UNDEF));
 	  if (WHILE_BODY (r))
 	    CONSTRUCTOR_APPEND_ELT (elts, NULL_TREE,
-				    get_reflection_raw (loc, WHILE_BODY (r), REFLECT_UNDEF));
+				    loop_body_part (loc, r, WHILE_BODY (r)));
 	}
       else if (TREE_CODE (r) == DO_STMT)
 	{
 	  if (DO_BODY (r))
 	    CONSTRUCTOR_APPEND_ELT (elts, NULL_TREE,
-				    get_reflection_raw (loc, DO_BODY (r), REFLECT_UNDEF));
+				    loop_body_part (loc, r, DO_BODY (r)));
 	  if (DO_COND (r))
 	    CONSTRUCTOR_APPEND_ELT (elts, NULL_TREE,
 				    get_reflection_raw (loc, DO_COND (r), REFLECT_UNDEF));
@@ -4324,12 +4665,12 @@ eval_statements_of (location_t loc, const constexpr_ctx *ctx, tree r,
 				    get_reflection_raw (loc, TREE_OPERAND (r, 0), REFLECT_UNDEF));
 	  if (TREE_OPERAND (r, 1))
 	    CONSTRUCTOR_APPEND_ELT (elts, NULL_TREE,
-				    get_reflection_raw (loc, TREE_OPERAND (r, 1), REFLECT_UNDEF));
+				    clause_part (loc, TREE_OPERAND (r, 1)));
 	  /* An if with no else has no else part, only the empty statement
 	     genericize_if_stmt adds for the gimplifier.  */
 	  if (TREE_OPERAND (r, 2) && !COND_EXPR_REFLECTION_NO_ELSE_P (r))
 	    CONSTRUCTOR_APPEND_ELT (elts, NULL_TREE,
-				    get_reflection_raw (loc, TREE_OPERAND (r, 2), REFLECT_UNDEF));
+				    clause_part (loc, TREE_OPERAND (r, 2)));
 	}
       else if (TREE_CODE (r) == LOOP_EXPR)
 	{
@@ -4342,9 +4683,12 @@ eval_statements_of (location_t loc, const constexpr_ctx *ctx, tree r,
 	  if (SWITCH_STMT_COND (r))
 	    CONSTRUCTOR_APPEND_ELT (elts, NULL_TREE,
 				    get_reflection_raw (loc, SWITCH_STMT_COND (r), REFLECT_UNDEF));
-	  if (SWITCH_STMT_BODY (r))
-	    CONSTRUCTOR_APPEND_ELT (elts, NULL_TREE,
-				    get_reflection_raw (loc, SWITCH_STMT_BODY (r), REFLECT_UNDEF));
+	  if (tree body = SWITCH_STMT_BODY (r))
+	    {
+	      bool braced = SWITCH_STMT_BODY_COMPOUND_P (r);
+	      CONSTRUCTOR_APPEND_ELT (elts, NULL_TREE,
+				      body_part (loc, r, body, braced));
+	    }
 	}
       else if (TREE_CODE (r) == TRY_BLOCK)
 	{
@@ -4425,6 +4769,21 @@ eval_is_statement (tree r)
     }
 }
 
+/* Implement LANG_HOOKS_TREE_INLINING_SHARED_OPERANDS_P: a reflection of a
+   statement is equal only to a reflection of the same statement, which
+   compare_reflections tells by the address of some of the trees, so a copy
+   of the reflection must not copy the statement.  A constexpr variable
+   holds an unshared copy of its value, as do a call's arguments and a
+   default argument, and the copy of an `if' would be a different `if'.  */
+
+bool
+cp_shared_operands_p (const_tree t)
+{
+  return (REFLECT_EXPR_P (t)
+	  && (eval_is_statement (REFLECT_EXPR_HANDLE (const_cast<tree> (t)))
+	      == boolean_true_node));
+}
+
 static tree
 eval_is_compound_statement (tree r)
 {
@@ -4432,11 +4791,11 @@ eval_is_compound_statement (tree r)
     return boolean_false_node;
   if (TREE_CODE (r) == STATEMENT_LIST)
     return boolean_true_node;
-  /* The scope of an `if' is the `if', and the scope of a `for' that
-     declares a variable is the `for'.  */
+  /* The scope of an `if', a `switch' or a `for' that declares a variable is
+     the statement.  */
   if (TREE_CODE (r) == BIND_EXPR)
     return ((!TREE_TYPE (r) || VOID_TYPE_P (TREE_TYPE (r)))
-	    && !BIND_EXPR_REFLECT_IF_SCOPE (r)
+	    && !BIND_EXPR_REFLECT_SELECTION_SCOPE (r)
 	    && !BIND_EXPR_REFLECT_FOR_SCOPE (r)
 	    && unwrap_for_scope (r) == r)
 	   ? boolean_true_node : boolean_false_node;
@@ -4744,12 +5103,15 @@ find_var_initializer_in_scope (tree var)
 		}
 	      /* The rest of the block after a local with a non-trivial destructor
 		 is the body of a TRY_FINALLY_EXPR (or, for a named return value, a
-		 TRY_CATCH_EXPR), as in append_block_statement.  */
+		 TRY_CATCH_EXPR), as in append_block_statement, or of a
+		 CLEANUP_STMT in an immediate function.  */
 	      else if (TREE_CODE (stmt) == TRY_FINALLY_EXPR
 		       || TREE_CODE (stmt) == TRY_CATCH_EXPR)
 		{
 		  return walk (TREE_OPERAND (stmt, 0));
 		}
+	      else if (TREE_CODE (stmt) == CLEANUP_STMT)
+		return walk (CLEANUP_BODY (stmt));
 	      else if (TREE_CODE (stmt) == IF_STMT)
 		{
 		  return (walk (IF_COND (stmt))
@@ -5523,7 +5885,7 @@ eval_init_statement_of (location_t loc, const constexpr_ctx *ctx, tree r,
 	       it.ptr != last.ptr; tsi_next (&it))
 	    {
 	      tree s = tsi_stmt (it);
-	      if (TREE_CODE (s) == DEBUG_BEGIN_STMT)
+	      if (TREE_CODE (s) == DEBUG_BEGIN_STMT || added_statement_p (s))
 		continue;
 	      init = s;
 	      break;
@@ -5551,7 +5913,11 @@ eval_init_statement_of (location_t loc, const constexpr_ctx *ctx, tree r,
     return get_null_reflection ();
   if (TREE_CODE (init) == STATEMENT_LIST)
     {
+      /* Not the variable of a temporary that the init-statement extends,
+	 which is part of its initializer.  */
       tree_stmt_iterator it = tsi_start (init);
+      while (!tsi_end_p (it) && added_statement_p (tsi_stmt (it)))
+	tsi_next (&it);
       if (tsi_end_p (it))
 	return get_null_reflection ();
       tree first = tsi_stmt (it);
@@ -5606,7 +5972,7 @@ eval_loop_body_of (location_t loc, const constexpr_ctx *ctx, tree r,
 			    fun, non_constant_p, jump_target);
 
   if (LOOP_BODY_COMPOUND_P (stmt))
-    return get_compound_statement_reflection_for (loc, stmt, body);
+    return loop_body_part (loc, stmt, body);
   while (body && ((TREE_CODE (body) == BIND_EXPR && !BIND_EXPR_VARS (body))
 		  || (TREE_CODE (body) == STATEMENT_LIST
 		      && STATEMENT_LIST_TAIL (body))))
@@ -5615,15 +5981,29 @@ eval_loop_body_of (location_t loc, const constexpr_ctx *ctx, tree r,
 	body = BIND_EXPR_BODY (body);
       else
 	{
-	  tree_stmt_iterator it = tsi_start (body);
-	  tree first = tsi_stmt (it);
-	  tsi_next (&it);
-	  if (!tsi_end_p (it))
+	  /* With -gstatement-frontiers, a body that isn't a block is a
+	     STATEMENT_LIST of a DEBUG_BEGIN_STMT and the statement, so look
+	     for the one statement that isn't a marker.  A null statement is
+	     the marker alone, which is the empty list without the markers.  */
+	  tree only = NULL_TREE;
+	  bool more = false;
+	  for (tree s : tsi_range (body))
+	    {
+	      if (TREE_CODE (s) == DEBUG_BEGIN_STMT)
+		continue;
+	      if (only)
+		{
+		  more = true;
+		  break;
+		}
+	      only = s;
+	    }
+	  if (more)
 	    break;
-	  body = first;
+	  body = only;
 	}
     }
-  body = unwrap_for_scope (body);
+  body = unwrap_for_scope (labeled_clause (loc, body));
   if (!body || (TREE_CODE (body) == STATEMENT_LIST
 		&& !STATEMENT_LIST_TAIL (body)))
     {
@@ -5650,7 +6030,8 @@ eval_then_statement_of (location_t loc, const constexpr_ctx *ctx, tree r,
   tree op = (TREE_CODE (if_stmt) == IF_STMT
 	     ? THEN_CLAUSE (if_stmt)
 	     : TREE_OPERAND (if_stmt, 1));
-  op = unwrap_for_scope (strip_debug_begin_stmts (strip_goto_prediction (op)));
+  op = strip_debug_begin_stmts (strip_goto_prediction (op));
+  op = unwrap_for_scope (labeled_clause (loc, op));
   if (!op || IS_EMPTY_STMT (op) || op == void_node)
     return get_compound_statement_reflection_for (loc, if_stmt, NULL_TREE);
   return get_reflection_raw (loc, op, REFLECT_UNDEF);
@@ -5668,7 +6049,8 @@ eval_else_statement_of (location_t loc, const constexpr_ctx *ctx, tree r,
   tree op = (TREE_CODE (if_stmt) == IF_STMT
 	     ? ELSE_CLAUSE (if_stmt)
 	     : TREE_OPERAND (if_stmt, 2));
-  op = unwrap_for_scope (strip_debug_begin_stmts (strip_goto_prediction (op)));
+  op = strip_debug_begin_stmts (strip_goto_prediction (op));
+  op = unwrap_for_scope (labeled_clause (loc, op));
   if (!op || IS_EMPTY_STMT (op) || op == void_node)
     return get_null_reflection ();
   return get_reflection_raw (loc, op, REFLECT_UNDEF);
@@ -12380,10 +12762,18 @@ compare_reflections (tree lhs, tree rhs)
     return TREE_VALUE (lhs) == TREE_VALUE (rhs);
   else if (lkind == REFLECT_BASE)
     return lhs == rhs;
+  else if (null_statement_p (lhs) || null_statement_p (rhs))
+    /* A null statement is a statement, which is equal only to itself, and
+       its marker says which it is: a constexpr variable can hold a copy of
+       its DECL_EXPR, but not of the marker.  cp_tree_equal can't compare
+       two different markers.  */
+    return (null_statement_p (lhs) && null_statement_p (rhs)
+	    && DECL_EXPR_DECL (lhs) == DECL_EXPR_DECL (rhs));
   else if (for_of_for_scope (lhs) != lhs || for_of_for_scope (rhs) != rhs)
     return lhs == rhs;
-  else if (if_of_if_scope (lhs) != lhs || if_of_if_scope (rhs) != rhs)
-    /* The scope of an `if' is a statement, which is equal only to itself.  */
+  else if (selection_of_scope (lhs) != lhs || selection_of_scope (rhs) != rhs)
+    /* The scope of an `if' or `switch' is a statement, which is equal only
+       to itself.  */
     return lhs == rhs;
   else if (eval_is_compound_statement (lhs) == boolean_true_node
 	   && eval_is_compound_statement (rhs) == boolean_true_node)
@@ -12398,10 +12788,16 @@ compare_reflections (tree lhs, tree rhs)
 	return BIND_EXPR_BODY (lhs) == BIND_EXPR_BODY (rhs);
       return lhs == rhs;
     }
-  else if (TREE_CODE (lhs) == IF_STMT || TREE_CODE (rhs) == IF_STMT)
-    /* Likewise for an `if' with a constant condition that cp_genericize_r
-       keeps under -freflection: cp_tree_equal can't compare statements
-       either.  */
+  else if (TREE_CODE (lhs) == IF_STMT || TREE_CODE (rhs) == IF_STMT
+	   || (TREE_CODE (lhs) == COND_EXPR
+	       && eval_is_statement (lhs) == boolean_true_node)
+	   || (TREE_CODE (rhs) == COND_EXPR
+	       && eval_is_statement (rhs) == boolean_true_node))
+    /* Likewise for an `if', whether it's the IF_STMT of one with a constant
+       condition that cp_genericize_r keeps under -freflection or the
+       COND_EXPR genericize_if_stmt makes of the others: cp_tree_equal can't
+       compare the blocks in it, and two `if's that are alike are still two
+       statements.  */
     return lhs == rhs;
   else if (TYPE_P (lhs) && TYPE_P (rhs))
     {
@@ -12859,8 +13255,9 @@ reflection_mangle_prefix (tree refl, char prefix[3])
   /* For ^^T::x, we can't say what the reflection is going to be.  Just say
      it's something dependent.  This is at the end rather than the beginning
      because potential_constant_expression_1 doesn't handle codes like
-     TREE_BINFO.  */
-  if (uses_template_parms (h))
+     TREE_BINFO.  A statement is never dependent, and uses_template_parms
+     would look into it as if it were an expression.  */
+  if (!statement_reflection_p (refl) && uses_template_parms (h))
     {
       strcpy (prefix, "de");
       return h;

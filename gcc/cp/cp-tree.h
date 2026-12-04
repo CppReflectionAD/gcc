@@ -489,7 +489,7 @@ extern GTY(()) tree cp_global_trees[CPTI_MAX];
       modify_expr_compound_code (in MODIFY_EXPR)
    2: IDENTIFIER_KIND_BIT_2 (in IDENTIFIER_NODE)
       ICS_THIS_FLAG (in _CONV)
-      BIND_EXPR_REFLECT_IF_SCOPE (in BIND_EXPR)
+      BIND_EXPR_REFLECT_SELECTION_SCOPE (in BIND_EXPR)
       DECL_INITIALIZED_BY_CONSTANT_EXPRESSION_P (in VAR_DECL)
       STATEMENT_LIST_TRY_BLOCK (in STATEMENT_LIST)
       TYPENAME_TYPE_TAG_BIT_2 (in TYPENAME_TYPE)
@@ -547,6 +547,7 @@ extern GTY(()) tree cp_global_trees[CPTI_MAX];
       IF_STMT_REFLECTION_KEPT_P (in IF_STMT)
       LOOP_BODY_COMPOUND_P (in FOR_STMT, WHILE_STMT, DO_STMT)
       COND_EXPR_REFLECTION_NO_ELSE_P (in COND_EXPR)
+      SWITCH_STMT_BODY_COMPOUND_P (in SWITCH_STMT)
    5: IDENTIFIER_VIRTUAL_P (in IDENTIFIER_NODE)
       FUNCTION_RVALUE_QUALIFIED (in FUNCTION_TYPE, METHOD_TYPE)
       BIND_EXPR_REFLECT_BODY (in BIND_EXPR)
@@ -792,10 +793,11 @@ typedef struct ptrmem_cst * ptrmem_cst_t;
 /* Used to mark the block around the member initializers and cleanups.  */
 #define BIND_EXPR_BODY_BLOCK(NODE) \
   TREE_LANG_FLAG_3 (BIND_EXPR_CHECK (NODE))
-/* Under -freflection, the scope of an `if' whose condition or init-statement
-   declares a variable, or that holds a block that does: the declarations,
-   then the `if'.  std::meta::statements_of reports it as the `if' itself.  */
-#define BIND_EXPR_REFLECT_IF_SCOPE(NODE) \
+/* Under -freflection, the scope of a selection statement, an `if' or a
+   `switch', whose condition or init-statement declares a variable, or of an
+   `if' that holds a block that does: the declarations, then the statement.
+   std::meta::statements_of reports it as the statement itself.  */
+#define BIND_EXPR_REFLECT_SELECTION_SCOPE(NODE) \
   TREE_LANG_FLAG_2 (BIND_EXPR_CHECK (NODE))
 /* This BIND_EXPR is from body_of, for a function body that isn't a block.  */
 #define BIND_EXPR_REFLECT_BODY(NODE) \
@@ -809,10 +811,11 @@ typedef struct ptrmem_cst * ptrmem_cst_t;
 #define STATEMENT_LIST_TRY_BLOCK(NODE) \
   TREE_LANG_FLAG_2 (STATEMENT_LIST_CHECK (NODE))
 
-/* Under -freflection, a block that is a statement of a block is kept as a
-   compound statement even if it declares nothing, so that statements_of
-   gives it.  begin_compound_stmt marks its statement list, or in a template
-   its BIND_EXPR, and do_poplevel gives it a BIND_EXPR, marked too.  */
+/* Under -freflection, a block that is a statement of a block, or the then
+   or else statement of an if, is kept as a compound statement even if it
+   declares nothing, so that statements_of gives it.  begin_compound_stmt
+   marks its statement list, or in a template its BIND_EXPR, and do_poplevel
+   gives it a BIND_EXPR, marked too.  */
 #define BIND_EXPR_REFLECT_BLOCK(NODE) \
   TREE_LANG_FLAG_4 (BIND_EXPR_CHECK (NODE))
 /* Under -freflection, the scope of a `for' whose init-statement declares a
@@ -6032,6 +6035,9 @@ decl_template_parm_check (const_tree t, const char *f, int l, const char *fn)
    compound statement (brace-enclosed).  */
 #define LOOP_BODY_COMPOUND_P(NODE) \
   TREE_LANG_FLAG_4 (TREE_CHECK3 (NODE, FOR_STMT, WHILE_STMT, DO_STMT))
+/* Likewise for a SWITCH_STMT.  */
+#define SWITCH_STMT_BODY_COMPOUND_P(NODE) \
+  TREE_LANG_FLAG_4 (SWITCH_STMT_CHECK (NODE))
 
 /* Like PACK_EXPANSION_EXTRA_ARGS, for constexpr if.  IF_SCOPE is used while
    building an IF_STMT; IF_STMT_EXTRA_ARGS is used after it is complete.  */
@@ -9621,6 +9627,7 @@ extern tree process_metafunction (const constexpr_ctx *, tree, tree,
 extern tree get_reflection (location_t, tree, reflect_kind = REFLECT_UNDEF);
 extern tree get_null_reflection () ATTRIBUTE_PURE;
 extern bool null_reflection_p (const_tree) ATTRIBUTE_PURE;
+extern bool statement_reflection_p (const_tree) ATTRIBUTE_PURE;
 extern void rewrite_null_reflection (tree &);
 extern tree splice (tree);
 extern bool check_out_of_consteval_use (tree, bool = true);
@@ -9651,6 +9658,7 @@ extern tree reflection_declaration_marker (location_t);
 extern bool reflection_declaration_marker_p (tree);
 extern tree reflection_null_statement_marker (location_t);
 extern bool reflection_null_statement_marker_p (tree);
+extern bool cp_shared_operands_p (const_tree);
 
 /* Inline bodies.  */
 
