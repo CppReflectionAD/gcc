@@ -3497,6 +3497,99 @@ eval_has_body (tree r)
 
 static tree unwrap_for_scope (tree);
 
+/* True if TYPE is a specialization of std::meta::hooks::function.  */
+
+static bool
+function_hook_type_p (tree type)
+{
+  type = TYPE_MAIN_VARIANT (type);
+  if (!CLASS_TYPE_P (type) || !CLASSTYPE_TEMPLATE_INFO (type))
+    return false;
+  tree tmpl = CLASSTYPE_TI_TEMPLATE (type);
+  if (!DECL_NAME (tmpl) || !id_equal (DECL_NAME (tmpl), "function"))
+    return false;
+  tree ns = CP_DECL_CONTEXT (tmpl);
+  return (TREE_CODE (ns) == NAMESPACE_DECL
+	  && DECL_NAME (ns)
+	  && id_equal (DECL_NAME (ns), "hooks")
+	  && CP_DECL_CONTEXT (ns) == std_meta_node);
+}
+
+/* Run the hooks of FNDECL, whose body has just been parsed and not yet
+   folded: each annotation [[=std::meta::hooks::function (H)]] of FNDECL.
+   Its value is called with ^^FNDECL, which calls H (^^FNDECL), as a
+   manifestly constant-evaluated expression at namespace scope, so a hook
+   can walk body_of (^^FNDECL) as written.  If the call gives a bool, false
+   makes the program ill-formed.  If it gives a value of another non-void
+   type, that type must be structural, and the value is added to FNDECL as
+   an annotation, so that annotations_of (^^FNDECL) finds it later.  */
+
+void
+run_body_hooks (tree fndecl)
+{
+  for (tree a = lookup_annotation (DECL_ATTRIBUTES (fndecl));
+       a;
+       a = lookup_annotation (TREE_CHAIN (a)))
+    {
+      tree hook = TREE_VALUE (TREE_VALUE (a));
+      if (error_operand_p (hook)
+	  || !TREE_TYPE (hook)
+	  || !function_hook_type_p (TREE_TYPE (hook)))
+	continue;
+      location_t loc = cp_expr_loc_or_loc (hook,
+					   DECL_SOURCE_LOCATION (fndecl));
+      STRIP_ANY_LOCATION_WRAPPER (hook);
+      tree val;
+      /* Don't collect garbage while the call's trees are only on the
+	 stack, e.g. when the hook instantiates a function template.  */
+      ++function_depth;
+      push_to_top_level ();
+      {
+	releasing_vec args;
+	vec_safe_push (args, get_reflection_raw (loc, fndecl));
+	tree call = finish_call_expr (unshare_expr (hook), &args,
+				      /*disallow_virtual=*/true,
+				      /*koenig_p=*/false,
+				      tf_warning_or_error);
+	if (error_operand_p (call))
+	  val = error_mark_node;
+	else
+	  val = cxx_constant_value (call);
+      }
+      pop_from_top_level ();
+      --function_depth;
+
+      if (error_operand_p (val))
+	continue;
+      tree type = TREE_TYPE (val);
+      if (!type || VOID_TYPE_P (type))
+	continue;
+      if (TREE_CODE (type) == BOOLEAN_TYPE)
+	{
+	  if (integer_zerop (val))
+	    error_at (loc, "function hook rejected %qD", fndecl);
+	  continue;
+	}
+      if (!structural_type_p (type))
+	{
+	  auto_diagnostic_group d;
+	  error_at (loc, "the result of a function hook for %qD does not "
+		    "have structural type", fndecl);
+	  structural_type_p (type, true);
+	  continue;
+	}
+      /* Add the result as an annotation, as handle_annotation_attribute
+	 would for [[=val]].  It goes at the front of the list, so the loop
+	 doesn't see it.  */
+      tree args = build_tree_list (NULL_TREE, val);
+      ATTR_UNIQUE_VALUE_P (args) = 1;
+      DECL_ATTRIBUTES (fndecl)
+	= tree_cons (build_tree_list (internal_identifier,
+				      annotation_identifier),
+		     args, DECL_ATTRIBUTES (fndecl));
+    }
+}
+
 /* Process std::meta::body_of.
    Returns: The reflection of the body of the function represented by r.
    Throws: meta::exception unless r represents a function and is defined.  */
